@@ -17,6 +17,50 @@ defmodule Igniter.Project.ConfigTest do
       """)
     end
 
+    test "it creates nested config from quoted code" do
+      test_project()
+      |> Igniter.Project.Config.configure(
+        "fake.exs",
+        :fake,
+        [:foo, :bar],
+        {:code, quote(do: :crypto.mac(:hmac, :sha256, "key", "salt"))}
+      )
+      |> assert_creates("config/fake.exs", """
+      import Config
+      config :fake, foo: [bar: :crypto.mac(:hmac, :sha256, "key", "salt")]
+      """)
+    end
+
+    # Normalizing quoted code wraps a list in a `:__block__`; wrapping that again left the
+    # keyword list double-wrapped, so it no longer formatted as a trailing keyword argument.
+    @tag :regression
+    test "it creates three argument config from a quoted keyword list" do
+      test_project()
+      |> Igniter.Project.Config.configure_new(
+        "fake.exs",
+        :fake,
+        [Fake.Module],
+        {:code,
+         quote do
+           [
+             engine: Fake.Engine,
+             queues: [default: 10],
+             lifeline: [rescue_after: {2, :hours}],
+             repo: Fake.Repo
+           ]
+         end}
+      )
+      |> assert_creates("config/fake.exs", """
+      import Config
+
+      config :fake, Fake.Module,
+        engine: Fake.Engine,
+        queues: [default: 10],
+        lifeline: [rescue_after: {2, :hours}],
+        repo: Fake.Repo
+      """)
+    end
+
     @tag :regression
     test "it updates nested keyword values in three argument config" do
       test_project()
@@ -570,6 +614,48 @@ defmodule Igniter.Project.ConfigTest do
       """)
     end
 
+    # Sourceror wraps a lone expression followed by comments in a special single-child
+    # block; adding a second expression to that block crashed the formatter.
+    @tag :regression
+    test "it adds config to a file that only has `import Config` and comments" do
+      test_project(
+        files: %{
+          "config/fake.exs" => """
+          import Config
+
+          # some comment
+          # another comment
+          """
+        }
+      )
+      |> Igniter.Project.Config.configure("fake.exs", :fake, [:foo, :bar], "baz")
+      |> assert_content_equals("config/fake.exs", """
+      import Config
+      config :fake, foo: [bar: "baz"]
+
+      # some comment
+      # another comment
+      """)
+    end
+
+    @tag :regression
+    test "configure_new/6 adds config to a file that only has `import Config` and comments" do
+      test_project(
+        files: %{
+          "config/fake.exs" => """
+          import Config
+          # some comment
+          """
+        }
+      )
+      |> Igniter.Project.Config.configure_new("fake.exs", :fake, [Fake.Module, :bar], "baz")
+      |> assert_content_equals("config/fake.exs", """
+      import Config
+      config :fake, Fake.Module, bar: "baz"
+      # some comment
+      """)
+    end
+
     test "respect mix.exs :config_path" do
       mix_exs = """
       defmodule Test.MixProject do
@@ -599,6 +685,199 @@ defmodule Igniter.Project.ConfigTest do
       import Config
       config :fake, foo: [bar: "baz"]
       """)
+    end
+
+    test "creates configuration as a commented hint" do
+      test_project()
+      |> Igniter.Project.Config.configure(
+        "fake.exs",
+        :fake,
+        [:foo, :bar],
+        "baz",
+        commented?: true
+      )
+      |> assert_creates("config/fake.exs", """
+      import Config
+      # config :fake, foo: [bar: "baz"]
+      """)
+    end
+
+    test "adding a commented hint preserves an existing active value" do
+      igniter =
+        test_project(
+          files: %{
+            "config/config.exs" => """
+            import Config
+            config :my_app, enabled: false
+            """
+          }
+        )
+        |> Igniter.Project.Config.configure(
+          "config.exs",
+          :my_app,
+          [:enabled],
+          true,
+          commented?: true
+        )
+
+      source = Rewrite.source!(igniter.rewrite, "config/config.exs")
+      content = Rewrite.Source.get(source, :content)
+
+      assert Config.Reader.eval!(
+               "config/config.exs",
+               content,
+               []
+             )[:my_app][:enabled] == false
+
+      assert content =~ "# config :my_app, enabled: true"
+    end
+
+    test "adding a commented hint preserves an existing module configuration" do
+      igniter =
+        test_project(
+          files: %{
+            "config/config.exs" => """
+            import Config
+            config :my_app, MyApp.Endpoint, enabled: false
+            """
+          }
+        )
+        |> Igniter.Project.Config.configure(
+          "config.exs",
+          :my_app,
+          [MyApp.Endpoint, :enabled],
+          true,
+          commented?: true
+        )
+
+      source = Rewrite.source!(igniter.rewrite, "config/config.exs")
+      content = Rewrite.Source.get(source, :content)
+
+      assert Config.Reader.eval!(
+               "config/config.exs",
+               content,
+               []
+             )[:my_app][MyApp.Endpoint][:enabled] == false
+
+      assert content =~ "# config :my_app, MyApp.Endpoint, enabled: true"
+    end
+
+    test "creates a commented hint with explanatory comments" do
+      test_project()
+      |> Igniter.Project.Config.configure(
+        "fake.exs",
+        :fake,
+        [:enabled],
+        true,
+        commented?: true,
+        leading_comments: ["Uncomment to enable this feature."],
+        trailing_comments: ["Restart after changing this."]
+      )
+      |> assert_creates("config/fake.exs", """
+      import Config
+      # Uncomment to enable this feature.
+      # config :fake, enabled: true
+      # Restart after changing this.
+      """)
+    end
+
+    test "does not duplicate a commented hint when run twice" do
+      igniter =
+        test_project()
+        |> Igniter.Project.Config.configure(
+          "fake.exs",
+          :fake,
+          [:enabled],
+          true,
+          commented?: true
+        )
+        |> apply_igniter!()
+
+      igniter
+      |> Igniter.Project.Config.configure(
+        "fake.exs",
+        :fake,
+        [:enabled],
+        true,
+        commented?: true
+      )
+      |> assert_unchanged()
+    end
+
+    test "a hint in another scope does not prevent insertion" do
+      igniter =
+        test_project(
+          files: %{
+            "config/fake.exs" => """
+            import Config
+
+            if config_env() == :prod do
+              # config :fake, enabled: true
+            end
+            """
+          }
+        )
+        |> Igniter.Project.Config.configure(
+          "fake.exs",
+          :fake,
+          [:enabled],
+          true,
+          commented?: true
+        )
+
+      source = Rewrite.source!(igniter.rewrite, "config/fake.exs")
+      content = Rewrite.Source.get(source, :content)
+
+      config =
+        Config.Reader.eval!(
+          "config/fake.exs",
+          content,
+          env: :dev
+        )
+
+      assert Keyword.get(config, :fake, []) == []
+
+      assert length(
+               Regex.scan(
+                 ~r/^\s*# config :fake, enabled: true\s*$/m,
+                 content
+               )
+             ) == 2
+    end
+
+    test "does not duplicate a commented hint in an environment scope" do
+      igniter =
+        test_project(
+          files: %{
+            "config/fake.exs" => """
+            import Config
+
+            if config_env() == :prod do
+              config :fake, enabled: false
+            end
+            """
+          }
+        )
+        |> Igniter.Project.Config.configure(
+          "fake.exs",
+          :fake,
+          [:enabled],
+          true,
+          commented?: true,
+          env: :prod
+        )
+        |> apply_igniter!()
+
+      igniter
+      |> Igniter.Project.Config.configure(
+        "fake.exs",
+        :fake,
+        [:enabled],
+        true,
+        commented?: true,
+        env: :prod
+      )
+      |> assert_unchanged()
     end
   end
 
@@ -651,6 +930,84 @@ defmodule Igniter.Project.ConfigTest do
       |> assert_has_patch("config/runtime.exs", """
       4 - |  config :fake, :buz, :blat
       4 + |  config :fake, :buz, "baz"
+      """)
+    end
+
+    test "present multi-line value is overwritten with quoted code" do
+      test_project()
+      |> Igniter.create_new_file("config/runtime.exs", """
+      import Config
+
+      if config_env() == :prod do
+        config :fake,
+          secret:
+            :crypto.mac(
+              :hmac,
+              :sha256,
+              System.get_env("SECRET_KEY_BASE"),
+              "salt"
+            )
+      end
+      """)
+      |> apply_igniter!()
+      |> Igniter.Project.Config.configure_runtime_env(
+        :prod,
+        :fake,
+        [:secret],
+        {:code,
+         quote do
+           :crypto.mac(:hmac, :sha512, System.get_env("SECRET_KEY_BASE"), "salt")
+         end}
+      )
+      |> assert_has_patch("config/runtime.exs", """
+      5 + |    secret: :crypto.mac(:hmac, :sha512, System.get_env("SECRET_KEY_BASE"), "salt")
+      """)
+    end
+  end
+
+  describe "configure_runtime_env/6 with comments" do
+    @describetag :regression
+
+    test "it adds config to a file that only has comments" do
+      test_project(
+        files: %{
+          "config/runtime.exs" => """
+          # some comment
+
+          # another comment
+          """
+        }
+      )
+      |> Igniter.Project.Config.configure_runtime_env(:prod, :fake, [:buz], "baz")
+      |> assert_content_equals("config/runtime.exs", """
+      # some comment
+
+      # another comment
+      if config_env() == :prod do
+        config :fake, buz: "baz"
+      end
+      """)
+    end
+
+    test "it adds config to a file that only has `import Config` and comments" do
+      test_project(
+        files: %{
+          "config/runtime.exs" => """
+          import Config
+
+          # some comment
+          """
+        }
+      )
+      |> Igniter.Project.Config.configure_runtime_env(:prod, :fake, [:buz], "baz")
+      |> assert_content_equals("config/runtime.exs", """
+      import Config
+
+      if config_env() == :prod do
+        config :fake, buz: "baz"
+      end
+
+      # some comment
       """)
     end
   end
@@ -1034,6 +1391,35 @@ defmodule Igniter.Project.ConfigTest do
       )
       |> assert_has_patch("config/config.exs", """
       + |config :foo, bar: :baz, nested: [key: :value]
+      """)
+    end
+  end
+
+  describe "configure_group with comments" do
+    @tag :regression
+    test "adds configuration to a file that only has `import Config` and comments" do
+      test_project(
+        files: %{
+          "config/fake.exs" => """
+          import Config
+
+          # some comment
+          """
+        }
+      )
+      |> Igniter.Project.Config.configure_group(
+        "fake.exs",
+        :fake,
+        [:foo],
+        [{:bar, "baz"}, {:buz, "biz"}],
+        comment: "Configures fake"
+      )
+      |> assert_content_equals("config/fake.exs", """
+      import Config
+      # Configures fake
+      config :fake, foo: [bar: "baz", buz: "biz"]
+
+      # some comment
       """)
     end
   end
